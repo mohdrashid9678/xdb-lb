@@ -90,20 +90,21 @@ func TestLoad(t *testing.T) {
 		return path
 	}
 
-	t.Run("explicit interface", func(t *testing.T) {
-		cfg, err := Load(write(t, `{"interface":"lo","backends":["10.0.0.1"]}`))
+	t.Run("valid file", func(t *testing.T) {
+		cfg, err := Load(write(t, `{"interface":"eth0","backends":["10.0.0.1"]}`))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if cfg.Interface != "lo" {
-			t.Fatalf("interface = %q, want lo", cfg.Interface)
+		if cfg.Interface != "eth0" {
+			t.Fatalf("interface = %q, want eth0", cfg.Interface)
 		}
 	})
 
-	t.Run("unknown interface", func(t *testing.T) {
-		_, err := Load(write(t, `{"interface":"nope0","backends":["10.0.0.1"]}`))
-		if err == nil || !strings.Contains(err.Error(), "nope0") {
-			t.Fatalf("expected an interface error, got %v", err)
+	t.Run("invalid file names its path", func(t *testing.T) {
+		path := write(t, `{"backends":[]}`)
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), path) {
+			t.Fatalf("expected an error naming %s, got %v", path, err)
 		}
 	})
 
