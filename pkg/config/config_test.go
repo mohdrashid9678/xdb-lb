@@ -10,29 +10,52 @@ import (
 
 func TestParse(t *testing.T) {
 	tests := []struct {
-		name     string
-		json     string
-		want     []string
-		wantErrs []string
+		name         string
+		json         string
+		wantVIP      string
+		wantBackends []string
+		wantErrs     []string
 	}{
 		{
-			name: "valid",
-			json: `{"interface":"eth0","backends":["10.0.0.1","10.0.0.2"]}`,
-			want: []string{"10.0.0.1", "10.0.0.2"},
+			name:         "valid",
+			json:         `{"interface":"eth0","vip":"10.0.0.100","port":80,"backends":["10.0.0.1","10.0.0.2"]}`,
+			wantVIP:      "10.0.0.100:80",
+			wantBackends: []string{"10.0.0.1", "10.0.0.2"},
 		},
 		{
-			name: "ipv4-mapped ipv6 is unmapped",
-			json: `{"backends":["::ffff:10.0.0.1"]}`,
-			want: []string{"10.0.0.1"},
+			name:         "ipv4-mapped ipv6 is unmapped",
+			json:         `{"vip":"::ffff:10.0.0.100","port":443,"backends":["::ffff:10.0.0.1"]}`,
+			wantVIP:      "10.0.0.100:443",
+			wantBackends: []string{"10.0.0.1"},
 		},
 		{
-			name:     "no backends",
+			name:     "missing vip, port and backends are all reported",
 			json:     `{"interface":"eth0"}`,
-			wantErrs: []string{"at least one backend"},
+			wantErrs: []string{"vip: required", "at least one backend"},
+		},
+		{
+			name:     "missing port",
+			json:     `{"vip":"10.0.0.100","backends":["10.0.0.1"]}`,
+			wantErrs: []string{"port: required"},
+		},
+		{
+			name:     "port out of range",
+			json:     `{"vip":"10.0.0.100","port":70000,"backends":["10.0.0.1"]}`,
+			wantErrs: []string{"parse"},
+		},
+		{
+			name:     "ipv6 vip",
+			json:     `{"vip":"fe80::1","port":80,"backends":["10.0.0.1"]}`,
+			wantErrs: []string{`vip: "fe80::1" is not IPv4`},
+		},
+		{
+			name:     "backend equal to vip",
+			json:     `{"vip":"10.0.0.100","port":80,"backends":["10.0.0.100"]}`,
+			wantErrs: []string{`backends[0]: "10.0.0.100" is the vip`},
 		},
 		{
 			name:     "unknown key",
-			json:     `{"backend":["10.0.0.1"]}`,
+			json:     `{"vip":"10.0.0.100","port":80,"backend":["10.0.0.1"]}`,
 			wantErrs: []string{`unknown field "backend"`},
 		},
 		{
@@ -42,7 +65,7 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name: "every invalid backend is reported",
-			json: `{"backends":["10.0.0.1","bad","10.0.0.1","fe80::1"]}`,
+			json: `{"vip":"10.0.0.100","port":80,"backends":["10.0.0.1","bad","10.0.0.1","fe80::1"]}`,
 			wantErrs: []string{
 				`backends[1]: "bad" is not an IP address`,
 				`backends[2]: "10.0.0.1" duplicates backends[0]`,
@@ -68,10 +91,13 @@ func TestParse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if len(cfg.Backends) != len(tt.want) {
-				t.Fatalf("got %d backends, want %d", len(cfg.Backends), len(tt.want))
+			if cfg.VIP != netip.MustParseAddrPort(tt.wantVIP) {
+				t.Errorf("vip = %v, want %s", cfg.VIP, tt.wantVIP)
 			}
-			for i, want := range tt.want {
+			if len(cfg.Backends) != len(tt.wantBackends) {
+				t.Fatalf("got %d backends, want %d", len(cfg.Backends), len(tt.wantBackends))
+			}
+			for i, want := range tt.wantBackends {
 				if cfg.Backends[i] != netip.MustParseAddr(want) {
 					t.Errorf("backends[%d] = %v, want %s", i, cfg.Backends[i], want)
 				}
@@ -91,7 +117,7 @@ func TestLoad(t *testing.T) {
 	}
 
 	t.Run("valid file", func(t *testing.T) {
-		cfg, err := Load(write(t, `{"interface":"eth0","backends":["10.0.0.1"]}`))
+		cfg, err := Load(write(t, `{"interface":"eth0","vip":"10.0.0.100","port":80,"backends":["10.0.0.1"]}`))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

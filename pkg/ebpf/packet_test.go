@@ -2,7 +2,14 @@ package ebpf
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
+)
+
+var (
+	testVIP     = netip.MustParseAddrPort("10.0.0.100:80")
+	clientMAC   = net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01}
+	balancerMAC = net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02}
 )
 
 const (
@@ -28,6 +35,7 @@ type frame struct {
 	dport     uint16
 	ihl       uint8
 	ipOptions int
+	fragOff   uint16
 	truncate  int
 }
 
@@ -46,10 +54,10 @@ func (f frame) bytes() []byte {
 		f.src = netip.MustParseAddr("10.0.0.2")
 	}
 	if !f.dst.IsValid() {
-		f.dst = netip.MustParseAddr("10.0.0.1")
+		f.dst = testVIP.Addr()
 	}
 	if f.dport == 0 {
-		f.dport = 80
+		f.dport = testVIP.Port()
 	}
 	ipLen := ipHdrLen + f.ipOptions
 	if f.ihl == 0 {
@@ -57,11 +65,14 @@ func (f frame) bytes() []byte {
 	}
 
 	pkt := make([]byte, ethHdrLen+ipLen+tcpHdrLen)
+	copy(pkt[0:], balancerMAC)
+	copy(pkt[6:], clientMAC)
 	binary.BigEndian.PutUint16(pkt[12:], f.etherType)
 
 	ip := pkt[ethHdrLen:]
 	ip[0] = 4<<4 | f.ihl
 	binary.BigEndian.PutUint16(ip[2:], uint16(ipLen+tcpHdrLen))
+	binary.BigEndian.PutUint16(ip[6:], f.fragOff)
 	ip[8] = 64
 	ip[9] = f.proto
 	copy(ip[12:], f.src.AsSlice())
