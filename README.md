@@ -1,7 +1,5 @@
 # XDP-LB: High-Performance Layer 4 Load Balancer
 
-[![CI](https://github.com/mohdrashid9678/xdb-lb/actions/workflows/ci.yml/badge.svg)](https://github.com/mohdrashid9678/xdb-lb/actions/workflows/ci.yml)
-
 XDP-LB is a kernel-level Layer 4 load balancer built on **eBPF** and **XDP (eXpress Data Path)**. Packets are processed inside the Network Interface Card (NIC) driver, before the Linux networking stack allocates any per-packet state, so the per-packet cost is measured in nanoseconds.
 
 ## Architecture
@@ -180,7 +178,7 @@ The data plane tests and benchmark load the eBPF program into the kernel and run
 make test GOTESTFLAGS="-exec sudo"
 ```
 
-They cover the verdict for each packet type, malformed headers, flow stickiness and the spread of flows across backends. CI runs the build, lint, tests and benchmark on every pull request.
+They cover the verdict for each packet type, malformed headers, flow stickiness and the spread of flows across backends.
 
 The eBPF C code is compiled with `-Wall -Werror`.
 
