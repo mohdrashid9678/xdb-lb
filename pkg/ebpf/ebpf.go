@@ -74,18 +74,25 @@ func loadSpec(opts Options) (*ebpf.CollectionSpec, error) {
 	return spec, nil
 }
 
-func (e *Engine) Attach(ifaceName string) error {
+// Attach links the program to the interface in the given mode.
+func (e *Engine) Attach(ifaceName string, mode AttachMode) error {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return fmt.Errorf("lookup interface: %w", err)
 	}
 
+	flags, ok := attachFlags[mode]
+	if !ok {
+		return fmt.Errorf("unknown XDP mode %q", mode)
+	}
+
 	l, err := link.AttachXDP(link.XDPOptions{
 		Program:   e.objs.XdpLoadBalancer,
 		Interface: iface.Index,
+		Flags:     flags,
 	})
 	if err != nil {
-		return fmt.Errorf("attach XDP: %w", err)
+		return fmt.Errorf("attach XDP (%s mode): %w", mode, err)
 	}
 
 	e.link = l

@@ -6,12 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 )
-
-const autoInterface = "auto"
 
 type Config struct {
 	Interface string
@@ -23,7 +20,7 @@ type file struct {
 	Backends  []string `json:"backends"`
 }
 
-// Load reads the configuration at path and resolves the interface to attach to.
+// Load reads and validates the configuration at path.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -33,11 +30,6 @@ func Load(path string) (*Config, error) {
 	cfg, err := Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-
-	cfg.Interface, err = resolveInterface(cfg.Interface)
-	if err != nil {
-		return nil, err
 	}
 	return cfg, nil
 }
@@ -86,51 +78,4 @@ func parseBackends(in []string) ([]netip.Addr, error) {
 		addrs = append(addrs, addr)
 	}
 	return addrs, errors.Join(errs...)
-}
-
-func resolveInterface(name string) (string, error) {
-	if name == "" || name == autoInterface {
-		iface, err := defaultInterface()
-		if err != nil {
-			return "", fmt.Errorf("auto-detect interface: %w", err)
-		}
-		return iface, nil
-	}
-	if _, err := net.InterfaceByName(name); err != nil {
-		return "", fmt.Errorf("interface %q: %w", name, err)
-	}
-	return name, nil
-}
-
-// defaultInterface returns the interface that carries the default route.
-// Dialing UDP sends no packet; it only resolves the local address.
-func defaultInterface() (string, error) {
-	conn, err := net.Dial("udp", "8.8.8.8:80")
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return "", err
-	}
-
-	for _, iface := range interfaces {
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip.Equal(localAddr.IP) {
-				return iface.Name, nil
-			}
-		}
-	}
-	return "", errors.New("no active interface found")
 }

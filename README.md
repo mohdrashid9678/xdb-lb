@@ -76,7 +76,7 @@ make
 
 | Key | Description |
 | --- | --- |
-| `interface` | Interface to attach to. `"auto"` selects the interface that carries the default route. |
+| `interface` | Interface to attach to. `"auto"` selects the interface that carries the default route. Overridden by `-interface`. |
 | `backends` | 1 to 10 unique IPv4 addresses. |
 
 ### 4. Run
@@ -88,8 +88,22 @@ sudo ./xdp-lb -config config.json
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-config` | `config.json` | Path to the configuration file. |
+| `-interface` | | Interface to attach to. Overrides the configuration file. |
+| `-xdp-mode` | `auto` | Where the program runs: `auto`, `native`, `generic` or `offload`. |
+| `-stats-interval` | `3s` | Interval between telemetry reports. |
 | `-debug` | `false` | Trace every packet to the kernel trace pipe. Slow; not for use under load. |
+| `-version` | | Print the version and exit. |
 | `-h` | | Print usage. |
+
+### XDP modes
+| Mode | Where the program runs | Use |
+| --- | --- | --- |
+| `native` | Inside the NIC driver, before `sk_buff` allocation. | Production. Fails if the driver has no XDP support. |
+| `generic` | In the network stack, after `sk_buff` allocation. | Any interface, including loopback. Slower. |
+| `offload` | On the NIC hardware. | SmartNICs that support it. |
+| `auto` | Native when the driver supports it, otherwise generic. | Default. |
+
+Use `-xdp-mode native` when measuring performance, so a silent fallback to generic mode cannot skew the result.
 
 Stop the daemon with `Ctrl-C`; the XDP program is detached on exit.
 
@@ -108,7 +122,7 @@ sudo ip netns exec xdp-test ip link set lo up
 
 Run the daemon with tracing on (Terminal 1):
 ```bash
-sudo ./xdp-lb -config config.json -debug
+sudo ./xdp-lb -interface veth-host -xdp-mode native -debug
 ```
 ![Screenshot](assets/telemetry.png)
 
@@ -134,35 +148,46 @@ sudo ip link del veth-host
 ```
 
 ## Benchmarks
-The data plane is benchmarked with `BPF_PROG_TEST_RUN`: the kernel executes the loaded program repeatedly on a 54-byte TCP SYN and reports the time per run. This measures program execution only. It excludes the NIC driver and memory costs, so it is a per-packet cost, not a throughput figure.
+The data plane is benchmarked with `BPF_PROG_TEST_RUN`: the kernel executes the loaded program repeatedly on a single frame. This measures program execution only. It excludes the NIC driver and memory costs, so it is a per-packet cost, not a throughput figure.
 
-| Configuration | Loaded instructions | Time per packet |
+| Packet | Path | Time per packet |
 | --- | --- | --- |
-| Default | 115 | 16.5 ns |
-| `-debug` | 131 | 469 ns |
+| TCP | parse → hash → select → count | 14.5 ns |
+| UDP | parse, then pass through | 6.8 ns |
+| Non-IP (ARP) | pass through at the Ethernet header | 6.6 ns |
+| TCP with `-debug` | as TCP, plus per-packet tracing | 390 ns |
 
-Median of 5 runs. Intel Xeon @ 2.10GHz (virtualized, 4 vCPU), Linux 6.18, clang 18, Go 1.24.
+Median of 5 runs. The loaded program is 115 instructions (131 with `-debug`). Intel Xeon @ 2.30GHz (virtualized, 4 vCPU), Linux 6.18, clang 18, Go 1.24.
 
-Reproduce (requires root):
+Reproduce:
 ```bash
-sudo env "PATH=$PATH" make bench
+make bench GOTESTFLAGS="-exec sudo"
 ```
 
 ## Development
 | Command | Description |
 | --- | --- |
 | `make` | Generate the eBPF bindings and build `xdp-lb`. |
-| `make test` | Run the unit tests. |
-| `make bench` | Run the data plane benchmark (requires root). |
+| `make test` | Run the tests. |
+| `make bench` | Run the data plane benchmark. |
+| `make lint` | Check formatting, `go vet` and `go.mod`. |
 | `make clean` | Remove the binary and generated files. |
+
+The data plane tests and benchmark load the eBPF program into the kernel and run it on crafted packets, with no network interface involved. They need root and are skipped without it:
+```bash
+make test GOTESTFLAGS="-exec sudo"
+```
+
+They cover the verdict for each packet type, malformed headers, flow stickiness and the spread of flows across backends.
 
 The eBPF C code is compiled with `-Wall -Werror`.
 
 ```
 bpf/              eBPF data plane (C)
-cmd/              daemon entry point
-pkg/config/       configuration loading and validation
-pkg/ebpf/         program loading, map programming, benchmark
+cmd/              daemon entry point and flags
+pkg/config/       configuration parsing and validation
+pkg/ebpf/         program loading, map programming, data plane tests
+pkg/netif/        interface resolution
 pkg/telemetry/    counter reporting
 ```
 
@@ -174,7 +199,7 @@ pkg/telemetry/    counter reporting
 ## Contributing
 1. Open an issue describing the change.
 2. Create a branch named `t-<issue-number>-<short-description>`.
-3. Run `gofmt`, `go vet ./...` and `make test` before pushing.
+3. Run `make lint` and `make test GOTESTFLAGS="-exec sudo"` before pushing.
 4. Open a pull request that references the issue.
 
 ## Author
