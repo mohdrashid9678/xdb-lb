@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,9 +15,13 @@ import (
 
 	"github.com/mohdrashid9678/xdb-lb/pkg/config"
 	"github.com/mohdrashid9678/xdb-lb/pkg/ebpf"
+	"github.com/mohdrashid9678/xdb-lb/pkg/neigh"
 	"github.com/mohdrashid9678/xdb-lb/pkg/netif"
 	"github.com/mohdrashid9678/xdb-lb/pkg/telemetry"
 )
+
+// neighTimeout bounds how long startup waits for backends to answer ARP.
+const neighTimeout = 3 * time.Second
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
@@ -100,7 +105,13 @@ func run(ctx context.Context, opts options) (err error) {
 		return err
 	}
 
-	engine, err := ebpf.NewEngine(cfg.Backends, ebpf.Options{Debug: opts.debug})
+	backends, err := resolveBackends(ctx, ifaceName, cfg.Backends)
+	if err != nil {
+		return err
+	}
+
+	service := ebpf.Service{VIP: cfg.VIP, Backends: backends}
+	engine, err := ebpf.NewEngine(service, ebpf.Options{Debug: opts.debug})
 	if err != nil {
 		return fmt.Errorf("initialize eBPF engine: %w", err)
 	}
@@ -114,10 +125,30 @@ func run(ctx context.Context, opts options) (err error) {
 		return fmt.Errorf("attach to interface %s: %w", ifaceName, err)
 	}
 	log.Printf("XDP L4 Balancer %s attached to %s (%s mode)", version, ifaceName, opts.mode)
-	log.Printf("Hashing TCP flows across %d backends", len(cfg.Backends))
+	log.Printf("Balancing %s across %d backends", cfg.VIP, len(backends))
+	for _, b := range backends {
+		log.Printf("Backend %s at %s", b.Addr, b.MAC)
+	}
 
 	telemetry.Run(ctx, engine, cfg.Backends, opts.statsInterval)
 
 	log.Println("Detaching XDP program and shutting down...")
 	return nil
+}
+
+// resolveBackends looks up the MAC address of every backend on the interface.
+func resolveBackends(ctx context.Context, ifaceName string, addrs []netip.Addr) ([]ebpf.Backend, error) {
+	ctx, cancel := context.WithTimeout(ctx, neighTimeout)
+	defer cancel()
+
+	macs, err := neigh.NewResolver().Resolve(ctx, ifaceName, addrs)
+	if err != nil {
+		return nil, fmt.Errorf("resolve backends: %w", err)
+	}
+
+	backends := make([]ebpf.Backend, len(addrs))
+	for i, addr := range addrs {
+		backends[i] = ebpf.Backend{Addr: addr, MAC: macs[i]}
+	}
+	return backends, nil
 }

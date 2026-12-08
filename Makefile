@@ -20,6 +20,9 @@ test: generate
 bench: generate
 	go test $(GOTESTFLAGS) ./pkg/ebpf -run '^$$' -bench . -count 5
 
+demo: build
+	scripts/demo.sh
+
 lint: generate
 	@test -z "$$(gofmt -l .)" || (echo "gofmt needed:"; gofmt -l .; exit 1)
 	go vet ./...
@@ -30,4 +33,4 @@ clean:
 	rm -f xdp-lb
 	rm -f pkg/ebpf/bpf_bpfel.go pkg/ebpf/bpf_bpfeb.go pkg/ebpf/bpf_bpfel.o pkg/ebpf/bpf_bpfeb.o
 
-.PHONY: all generate build test bench lint clean
+.PHONY: all generate build test bench demo lint clean
