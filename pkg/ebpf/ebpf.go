@@ -13,6 +13,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+
+	"github.com/mohdrashid9678/xdb-lb/pkg/maglev"
 )
 
 // Service is a virtual address and the backends that serve it.
@@ -25,6 +27,8 @@ type Service struct {
 type Backend struct {
 	Addr netip.Addr
 	MAC  net.HardwareAddr
+	// Weight is the backend's share of new flows relative to the others.
+	Weight int
 }
 
 // Options are fixed for the lifetime of the loaded program.
@@ -51,7 +55,7 @@ func NewEngine(svc Service, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if max := spec.Maps["backends"].MaxEntries; uint32(len(svc.Backends)) > max {
+	if max := backendCapacity(spec); len(svc.Backends) > max {
 		return nil, fmt.Errorf("%d backends configured, at most %d supported", len(svc.Backends), max)
 	}
 
@@ -64,7 +68,7 @@ func NewEngine(svc Service, opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("load bpf objects: %w", err)
 	}
 
-	if err := e.populateMaps(svc.Backends); err != nil {
+	if err := e.program(svc.Backends); err != nil {
 		e.objs.Close()
 		return nil, err
 	}
@@ -84,6 +88,9 @@ func (s Service) validate() error {
 		}
 		if len(b.MAC) != len(bpfBackend{}.Mac) {
 			return fmt.Errorf("backend %s: invalid MAC address %q", b.Addr, b.MAC)
+		}
+		if b.Weight < 1 {
+			return fmt.Errorf("backend %s: weight %d, want at least 1", b.Addr, b.Weight)
 		}
 	}
 	return nil
@@ -168,20 +175,36 @@ func (e *Engine) PacketCounts() ([]uint64, error) {
 	return counts, nil
 }
 
-func (e *Engine) populateMaps(backends []Backend) error {
+func backendCapacity(spec *ebpf.CollectionSpec) int {
+	return int(spec.Variables["backends"].Size()) / binary.Size(bpfBackend{})
+}
+
+// program writes the backends and the Maglev table that spreads flows over
+// them. A backend's id is its position in the list.
+func (e *Engine) program(backends []Backend) error {
+	entries := make([]bpfBackend, int(e.objs.Backends.Size())/binary.Size(bpfBackend{}))
+	shares := make([]maglev.Backend, len(backends))
 	for i, b := range backends {
-		entry := bpfBackend{Ip: networkOrder32(b.Addr)}
-		copy(entry.Mac[:], b.MAC)
-		if err := e.objs.Backends.Put(uint32(i), entry); err != nil {
-			return fmt.Errorf("write backend %d (%s): %w", i, b.Addr, err)
-		}
+		entries[i].Ip = networkOrder32(b.Addr)
+		copy(entries[i].Mac[:], b.MAC)
+
+		addr := b.Addr.As4()
+		shares[i] = maglev.Backend{Key: uint64(binary.BigEndian.Uint32(addr[:])), Weight: b.Weight}
+	}
+	if err := e.objs.Backends.Set(entries); err != nil {
+		return fmt.Errorf("write backends: %w", err)
 	}
 
-	n := uint32(len(backends))
-	for slot := uint32(0); slot < e.objs.ChRing.MaxEntries(); slot++ {
-		if err := e.objs.ChRing.Put(slot, slot%n); err != nil {
-			return fmt.Errorf("write ring slot %d: %w", slot, err)
-		}
+	table, err := maglev.Table(int(e.objs.Ring.Size()), shares)
+	if err != nil {
+		return fmt.Errorf("build lookup table: %w", err)
+	}
+	ring := make([]uint8, len(table))
+	for slot, id := range table {
+		ring[slot] = uint8(id)
+	}
+	if err := e.objs.Ring.Set(ring); err != nil {
+		return fmt.Errorf("write lookup table: %w", err)
 	}
 	return nil
 }

@@ -45,14 +45,12 @@ int xdp_load_balancer(struct xdp_md *ctx) {
 
     __u32 hash = jhash_5tuple(iph->saddr, iph->daddr, tcph->source, tcph->dest, iph->protocol);
 
-    __u32 ring_index = hash % RING_SIZE;
-    __u32 *backend_id = bpf_map_lookup_elem(&ch_ring, &ring_index);
-    if (!backend_id) return XDP_PASS;
+    // Multiply-shift maps the hash onto the table without a division.
+    __u32 slot = ((__u64)hash * RING_SIZE) >> 32;
+    __u32 backend_id = ring[slot];
+    struct backend *backend = &backends[backend_id];
 
-    struct backend *backend = bpf_map_lookup_elem(&backends, backend_id);
-    if (!backend) return XDP_PASS;
-
-    __u64 *stats = bpf_map_lookup_elem(&backend_stats, backend_id);
+    __u64 *stats = bpf_map_lookup_elem(&backend_stats, &backend_id);
     if (stats) {
         __sync_fetch_and_add(stats, 1);
     }

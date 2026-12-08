@@ -20,8 +20,9 @@ func testService(backends int) Service {
 	svc := Service{VIP: testVIP, Backends: make([]Backend, backends)}
 	for i := range svc.Backends {
 		svc.Backends[i] = Backend{
-			Addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(11 + i)}),
-			MAC:  net.HardwareAddr{0x02, 0, 0, 0, 0xbe, byte(i)},
+			Addr:   netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(11 + i)}),
+			MAC:    net.HardwareAddr{0x02, 0, 0, 0, 0xbe, byte(i)},
+			Weight: 1,
 		}
 	}
 	return svc
@@ -29,10 +30,15 @@ func testService(backends int) Service {
 
 func newTestEngine(tb testing.TB, backends int, opts Options) *Engine {
 	tb.Helper()
+	return newServiceEngine(tb, testService(backends), opts)
+}
+
+func newServiceEngine(tb testing.TB, svc Service, opts Options) *Engine {
+	tb.Helper()
 	if os.Geteuid() != 0 {
 		tb.Skip("loading eBPF programs requires root")
 	}
-	e, err := NewEngine(testService(backends), opts)
+	e, err := NewEngine(svc, opts)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -169,6 +175,65 @@ func TestFlowDistribution(t *testing.T) {
 	}
 }
 
+func TestWeightedDistribution(t *testing.T) {
+	const (
+		flows     = 20000
+		tolerance = 0.05
+	)
+	svc := testService(3)
+	weights := []int{1, 2, 5}
+	total := 0
+	for i, w := range weights {
+		svc.Backends[i].Weight = w
+		total += w
+	}
+	e := newServiceEngine(t, svc, Options{})
+
+	got := make([]int, len(weights))
+	for i := range flows {
+		_, out := e.send(t, tcpFrame("10.0.0.2", uint16(1024+i)))
+		got[backendIndex(svc, out[0:6])]++
+	}
+	t.Logf("%d flows across weights %v: %v", flows, weights, got)
+
+	for i, w := range weights {
+		want := float64(flows) * float64(w) / float64(total)
+		if deviation := (float64(got[i]) - want) / want; deviation < -tolerance || deviation > tolerance {
+			t.Errorf("weight %d received %d flows, %.1f%% from the expected %d", w, got[i], deviation*100, int(want))
+		}
+	}
+}
+
+// Flows on the surviving backends must stay where they are when another
+// backend is removed. With a modulo table most of them would move.
+func TestRemovingABackendKeepsOtherFlows(t *testing.T) {
+	const flows = 20000
+	svc := testService(10)
+	removed := svc.Backends[0].MAC
+
+	before := newServiceEngine(t, svc, Options{})
+	svc.Backends = svc.Backends[1:]
+	after := newServiceEngine(t, svc, Options{})
+
+	survivors, moved := 0, 0
+	for i := range flows {
+		f := tcpFrame("10.0.0.2", uint16(1024+i))
+		_, was := before.send(t, f)
+		if bytes.Equal(was[0:6], removed) {
+			continue
+		}
+		survivors++
+		if _, is := after.send(t, f); !bytes.Equal(is[0:6], was[0:6]) {
+			moved++
+		}
+	}
+	t.Logf("%d of %d flows on surviving backends moved", moved, survivors)
+
+	if fraction := float64(moved) / float64(survivors); fraction > 0.02 {
+		t.Errorf("%.2f%% of flows on surviving backends moved, want under 2%%", fraction*100)
+	}
+}
+
 func TestServiceValidation(t *testing.T) {
 	invalid := map[string]func(*Service){
 		"no backends":  func(s *Service) { s.Backends = nil },
@@ -176,6 +241,7 @@ func TestServiceValidation(t *testing.T) {
 		"zero port":    func(s *Service) { s.VIP = netip.AddrPortFrom(s.VIP.Addr(), 0) },
 		"ipv6 backend": func(s *Service) { s.Backends[0].Addr = netip.MustParseAddr("fe80::1") },
 		"short MAC":    func(s *Service) { s.Backends[0].MAC = net.HardwareAddr{1, 2, 3} },
+		"zero weight":  func(s *Service) { s.Backends[0].Weight = 0 },
 	}
 	for name, mutate := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -193,10 +259,11 @@ func TestServiceValidation(t *testing.T) {
 }
 
 func TestBackendLimit(t *testing.T) {
-	newTestEngine(t, 10, Options{})
+	const limit = 256
+	newTestEngine(t, limit, Options{})
 
-	if _, err := NewEngine(testService(11), Options{}); err == nil {
-		t.Fatal("expected an error for 11 backends")
+	if _, err := NewEngine(testService(limit+1), Options{}); err == nil {
+		t.Fatalf("expected an error for %d backends", limit+1)
 	}
 }
 

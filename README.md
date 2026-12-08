@@ -3,10 +3,10 @@
 XDP-LB is a kernel-level Layer 4 load balancer built on **eBPF** and **XDP (eXpress Data Path)**. It forwards TCP connections for a virtual IP to a pool of backends from inside the Network Interface Card (NIC) driver, before the Linux networking stack allocates any per-packet state, so the per-packet cost is measured in nanoseconds.
 
 ## Architecture
-The system is divided into two decoupled layers that share state through eBPF maps:
+The system is divided into two decoupled layers that share state through eBPF maps and global data:
 
 * **The Data Plane (C):** A C program compiled to eBPF bytecode and attached at the XDP hook. It runs in the kernel once per received packet.
-* **The Control Plane (Go):** A user-space daemon built with `cilium/ebpf`. It validates the configuration, resolves backend MAC addresses, loads the program, programs the maps and reports telemetry.
+* **The Control Plane (Go):** A user-space daemon built with `cilium/ebpf`. It validates the configuration, resolves backend MAC addresses, builds the Maglev lookup table, loads the program and reports telemetry.
 
 ```
  user space                                        kernel
@@ -14,7 +14,7 @@ The system is divided into two decoupled layers that share state through eBPF ma
 │ config.json              │              │  NIC driver (XDP hook)       │
 │      │                   │              │        │                     │
 │      ▼                   │   writes     │        ▼                     │
-│ xdp-lb (Go) ─────────────┼─► ch_ring ───┼─► XDP program                │
+│ xdp-lb (Go) ─────────────┼─► ring ──────┼─► XDP program                │
 │      ▲                   │   backends   │   match → hash → select      │
 │      │       reads       │              │        │                     │
 │      └───────────────────┼── backend_stats ◄─────┤ count               │
@@ -44,20 +44,31 @@ For every received frame the data plane:
 1. Validates the Ethernet and IPv4 headers with explicit bounds checks. Truncated frames are dropped.
 2. Passes everything that is not TCP to the virtual IP and port through to the host stack untouched. The match is against load-time constants: two compares, no map lookup.
 3. Hashes the 5-Tuple (Src IP, Dst IP, Src Port, Dst Port, Protocol).
-4. Maps the hash onto a 251-slot ring (`ch_ring`) to select a backend, so every packet of a connection reaches the same backend.
+4. Maps the hash onto the 65,537-slot Maglev table (`ring`) to select a backend, so every packet of a connection reaches the same backend. The mapping is a multiply and a shift, not a division.
 5. Increments that backend's packet counter (`backend_stats`).
 6. Rewrites the Ethernet header (source: the balancer, destination: the backend) and returns `XDP_TX`, sending the frame back out of the interface it arrived on.
 
-### Maps
-| Map | Type | Key → Value | Written by |
+### Consistent hashing
+Backends are selected with [Maglev hashing](https://research.google/pubs/maglev-a-fast-and-reliable-software-network-load-balancer/). The control plane fills a table of 65,537 slots in which every backend claims slots in its own pseudo-random order, taking turns in proportion to its weight. The data plane only indexes the table.
+
+* **Even:** with equal weights, the slot counts of any two backends differ by at most one.
+* **Weighted:** a backend with weight 2 owns twice the slots, and so receives twice the flows, of a backend with weight 1.
+* **Stable:** when a backend is removed, its flows are shared out among the others, and under 1% of the flows on the remaining backends move. A plain `hash % backends` table moves half of them with 3 backends and almost 90% with 10.
+* **Reproducible:** the table depends only on the backend addresses and weights, not on their order, so balancers with the same backends make the same choice for the same connection.
+
+### State
+| Name | Kind | Contents | Written by |
 | --- | --- | --- | --- |
-| `ch_ring` | Array, 251 entries | ring slot → backend ID | Control plane, at start |
-| `backends` | Array, 10 entries | backend ID → IPv4 and MAC address | Control plane, at start |
-| `backend_stats` | Array, 10 entries | backend ID → packet count | Data plane, per packet |
+| `ring` | Global data, 65,537 × 1 byte | Maglev slot → backend ID | Control plane, at start |
+| `backends` | Global data, 256 entries | backend ID → IPv4 and MAC address | Control plane, at start |
+| `backend_stats` | Array map, 256 entries | backend ID → packet count | Data plane, per packet |
+
+The table and the backends are global data rather than maps: the program reads them with a plain memory access instead of a lookup call, and the whole table fits in 64 KiB of CPU cache.
 
 ## ✨ Core Features
 * **Direct Server Return:** Forwards with a MAC rewrite and `XDP_TX`; replies bypass the balancer.
-* **TCP Stickiness:** A 5-Tuple hash against the ring keeps every packet of a TCP connection on the same backend.
+* **Maglev Consistent Hashing:** A 5-Tuple hash against the Maglev table keeps every packet of a TCP connection on the same backend, and keeps connections in place when the backend set changes.
+* **Weighted Backends:** Each backend receives a share of connections proportional to its weight.
 * **Automatic Backend Discovery:** Backend MAC addresses are resolved from the kernel neighbour table at startup; a backend that is down or off-segment fails the start with a clear error.
 * **Kernel-Space to User-Space Telemetry:** Per-backend counters are aggregated in kernel memory and polled asynchronously by Go.
 * **Validated Configuration:** Checked before anything touches the kernel. Every problem in the file is reported at once.
@@ -101,7 +112,16 @@ make
 | `interface` | Interface to attach to. `"auto"` selects the interface that carries the default route. Overridden by `-interface`. |
 | `vip` | Virtual IPv4 address clients connect to. |
 | `port` | TCP port of the service, 1 to 65535. |
-| `backends` | 1 to 10 unique IPv4 addresses on the same Layer 2 segment as the balancer. |
+| `backends` | 1 to 256 unique IPv4 addresses on the same Layer 2 segment as the balancer. Each entry is an address, or an object with an `address` and a `weight` from 1 to 256. The weight defaults to 1. |
+
+A backend with a weight receives a proportionally larger share of connections. Here `10.0.0.13` receives half of them:
+```json
+"backends": [
+    "10.0.0.11",
+    "10.0.0.12",
+    {"address": "10.0.0.13", "weight": 2}
+]
+```
 
 ### 4. Network setup
 On the balancer, add the VIP to the attached interface so the host answers ARP for it:
@@ -160,25 +180,26 @@ Requires `iproute2`, `ethtool`, `curl` and `python3`.
 sudo make demo
 ```
 ```
-2026/12/07 08:51:25 XDP L4 Balancer 7fac9b3-dirty attached to eth0 (native mode)
-2026/12/07 08:51:25 Backend 10.0.0.11 at 4e:00:6a:b4:2d:ed
-2026/12/07 08:51:25 Backend 10.0.0.12 at e2:e8:68:d7:bd:8f
-2026/12/07 08:51:25 Backend 10.0.0.13 at e2:c5:f7:c7:86:d2
+2026/12/08 13:43:49 XDP L4 Balancer 05e55ea-dirty attached to eth0 (native mode)
+2026/12/08 13:43:49 Backend 10.0.0.11 at 6e:28:ca:9d:27:ec, weight 1
+2026/12/08 13:43:49 Backend 10.0.0.12 at 42:c9:f4:8d:08:37, weight 1
+2026/12/08 13:43:49 Backend 10.0.0.13 at 06:34:4c:a9:21:83, weight 1
 
 Sending 60 requests to http://10.0.0.100:80/
-     26 backend-1 (10.0.0.11)
-     21 backend-2 (10.0.0.12)
-     13 backend-3 (10.0.0.13)
+     25 backend-1 (10.0.0.11)
+     17 backend-2 (10.0.0.12)
+     18 backend-3 (10.0.0.13)
 
-2026/12/07 08:51:27 Backend [10.0.0.11]: 174 packets routed
-2026/12/07 08:51:27 Backend [10.0.0.12]: 137 packets routed
-2026/12/07 08:51:27 Backend [10.0.0.13]: 86 packets routed
+2026/12/08 13:43:51 Backend [10.0.0.11]: 161 packets routed
+2026/12/08 13:43:51 Backend [10.0.0.12]: 108 packets routed
+2026/12/08 13:43:51 Backend [10.0.0.13]: 110 packets routed
 ```
 
-Pass a request count, or choose the attach mode:
+Pass a request count, or choose the attach mode or the backend weights:
 ```bash
 sudo scripts/demo.sh 300
 sudo XDP_MODE=generic scripts/demo.sh
+sudo WEIGHTS="1 2 5" scripts/demo.sh 400
 ```
 
 Everything is removed when the script exits.
@@ -205,13 +226,13 @@ The data plane is benchmarked with `BPF_PROG_TEST_RUN`: the kernel executes the 
 
 | Packet | Path | Time per packet |
 | --- | --- | --- |
-| TCP to the service | match → hash → select → count → rewrite → `XDP_TX` | 15.9 ns |
-| TCP to another port | parse, then pass through | 6.9 ns |
-| TCP to another address | pass through at the IP header | 6.8 ns |
-| Non-IP (ARP) | pass through at the Ethernet header | 7.1 ns |
-| TCP to the service with `-debug` | as forwarding, plus per-packet tracing | 387 ns |
+| TCP to the service | match → hash → select → count → rewrite → `XDP_TX` | 19.9 ns |
+| TCP to another port | parse, then pass through | 9.5 ns |
+| TCP to another address | pass through at the IP header | 9.2 ns |
+| Non-IP (ARP) | pass through at the Ethernet header | 9.7 ns |
+| TCP to the service with `-debug` | as forwarding, plus per-packet tracing | 524 ns |
 
-Median of 5 runs. The loaded program is 155 instructions (171 with `-debug`). Intel Xeon @ 2.30GHz (virtualized, 4 vCPU), Linux 6.18, clang 18, Go 1.24.
+Median of 5 runs. The loaded program is 136 instructions (152 with `-debug`). Intel Xeon @ 2.10GHz (virtualized, 4 vCPU), Linux 6.18, clang 18, Go 1.24.
 
 Reproduce:
 ```bash
@@ -221,8 +242,8 @@ make bench GOTESTFLAGS="-exec sudo"
 ## Limitations
 * IPv4 and TCP only, one virtual IP and port.
 * Backends must be on the balancer's Layer 2 segment; their MAC addresses are resolved once, at startup.
-* The ring is filled with `slot % backends`, so changing the backend list remaps most connections.
-* No health checks: a backend that goes down keeps its share of the ring.
+* The backend list and weights are read once, at startup.
+* No health checks: a backend that goes down keeps its share of the table.
 * IP fragments addressed to the service are passed to the host, not balanced.
 
 ## Development
@@ -240,7 +261,7 @@ The data plane tests and benchmark load the eBPF program into the kernel and run
 make test GOTESTFLAGS="-exec sudo"
 ```
 
-They cover the verdict for each packet type, the rewritten Ethernet header, malformed headers, flow stickiness and the spread of flows across backends.
+They cover the verdict for each packet type, the rewritten Ethernet header, malformed headers, flow stickiness, the spread of flows across equal and weighted backends, and how few flows move when a backend is removed.
 
 The eBPF C code is compiled with `-Wall -Werror`.
 
@@ -248,7 +269,8 @@ The eBPF C code is compiled with `-Wall -Werror`.
 bpf/              eBPF data plane (C)
 cmd/              daemon entry point and flags
 pkg/config/       configuration parsing and validation
-pkg/ebpf/         program loading, map programming, data plane tests
+pkg/ebpf/         program loading, table programming, data plane tests
+pkg/maglev/       Maglev lookup table construction
 pkg/neigh/        backend MAC address resolution
 pkg/netif/        interface resolution
 pkg/telemetry/    counter reporting
@@ -257,7 +279,7 @@ scripts/          local demo
 
 ## Future Roadmap
 * **IPIP Encapsulation:** Tunnel packets to backends so they no longer need to share a Layer 2 segment with the balancer.
-* **Active Health Checks:** Add a background worker in the Go control plane to probe backend servers and dynamically prune the Consistent Hashing Ring if a node dies.
+* **Active Health Checks:** Add a background worker in the Go control plane to probe backend servers and remove a dead node from the Maglev table.
 * **LRU Connection Cache:** Implement a Least Recently Used (LRU) eBPF Map to handle IP fragmentation and graceful backend draining.
 
 ## Contributing

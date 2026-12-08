@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -105,9 +106,17 @@ func run(ctx context.Context, opts options) (err error) {
 		return err
 	}
 
-	backends, err := resolveBackends(ctx, ifaceName, cfg.Backends)
+	addrs := make([]netip.Addr, len(cfg.Backends))
+	for i, b := range cfg.Backends {
+		addrs[i] = b.Addr
+	}
+	macs, err := resolveMACs(ctx, ifaceName, addrs)
 	if err != nil {
 		return err
+	}
+	backends := make([]ebpf.Backend, len(cfg.Backends))
+	for i, b := range cfg.Backends {
+		backends[i] = ebpf.Backend{Addr: b.Addr, MAC: macs[i], Weight: b.Weight}
 	}
 
 	service := ebpf.Service{VIP: cfg.VIP, Backends: backends}
@@ -127,17 +136,17 @@ func run(ctx context.Context, opts options) (err error) {
 	log.Printf("XDP L4 Balancer %s attached to %s (%s mode)", version, ifaceName, opts.mode)
 	log.Printf("Balancing %s across %d backends", cfg.VIP, len(backends))
 	for _, b := range backends {
-		log.Printf("Backend %s at %s", b.Addr, b.MAC)
+		log.Printf("Backend %s at %s, weight %d", b.Addr, b.MAC, b.Weight)
 	}
 
-	telemetry.Run(ctx, engine, cfg.Backends, opts.statsInterval)
+	telemetry.Run(ctx, engine, addrs, opts.statsInterval)
 
 	log.Println("Detaching XDP program and shutting down...")
 	return nil
 }
 
-// resolveBackends looks up the MAC address of every backend on the interface.
-func resolveBackends(ctx context.Context, ifaceName string, addrs []netip.Addr) ([]ebpf.Backend, error) {
+// resolveMACs looks up the MAC address of every backend on the interface.
+func resolveMACs(ctx context.Context, ifaceName string, addrs []netip.Addr) ([]net.HardwareAddr, error) {
 	ctx, cancel := context.WithTimeout(ctx, neighTimeout)
 	defer cancel()
 
@@ -145,10 +154,5 @@ func resolveBackends(ctx context.Context, ifaceName string, addrs []netip.Addr) 
 	if err != nil {
 		return nil, fmt.Errorf("resolve backends: %w", err)
 	}
-
-	backends := make([]ebpf.Backend, len(addrs))
-	for i, addr := range addrs {
-		backends[i] = ebpf.Backend{Addr: addr, MAC: macs[i]}
-	}
-	return backends, nil
+	return macs, nil
 }
