@@ -4,10 +4,12 @@
 #
 # Usage: sudo scripts/demo.sh [requests]
 #   XDP_MODE=native|generic   attach mode (default: native)
+#   WEIGHTS="1 2 5"           backend weights (default: "1 1 1")
 set -euo pipefail
 
 REQUESTS=${1:-60}
 XDP_MODE=${XDP_MODE:-native}
+read -r -a WEIGHTS <<<"${WEIGHTS:-1 1 1}"
 
 VIP=10.0.0.100
 PORT=80
@@ -81,7 +83,11 @@ cat >"$WORK/config.json" <<JSON
     "interface": "eth0",
     "vip": "$VIP",
     "port": $PORT,
-    "backends": ["${BACKEND_IPS[0]}", "${BACKEND_IPS[1]}", "${BACKEND_IPS[2]}"]
+    "backends": [
+        {"address": "${BACKEND_IPS[0]}", "weight": ${WEIGHTS[0]}},
+        {"address": "${BACKEND_IPS[1]}", "weight": ${WEIGHTS[1]}},
+        {"address": "${BACKEND_IPS[2]}", "weight": ${WEIGHTS[2]}}
+    ]
 }
 JSON
 

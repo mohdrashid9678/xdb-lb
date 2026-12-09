@@ -13,20 +13,26 @@ func TestParse(t *testing.T) {
 		name         string
 		json         string
 		wantVIP      string
-		wantBackends []string
+		wantBackends []Backend
 		wantErrs     []string
 	}{
 		{
 			name:         "valid",
 			json:         `{"interface":"eth0","vip":"10.0.0.100","port":80,"backends":["10.0.0.1","10.0.0.2"]}`,
 			wantVIP:      "10.0.0.100:80",
-			wantBackends: []string{"10.0.0.1", "10.0.0.2"},
+			wantBackends: []Backend{backend("10.0.0.1", 1), backend("10.0.0.2", 1)},
+		},
+		{
+			name:         "weighted backends",
+			json:         `{"vip":"10.0.0.100","port":80,"backends":["10.0.0.1",{"address":"10.0.0.2","weight":3},{"address":"10.0.0.3"}]}`,
+			wantVIP:      "10.0.0.100:80",
+			wantBackends: []Backend{backend("10.0.0.1", 1), backend("10.0.0.2", 3), backend("10.0.0.3", 1)},
 		},
 		{
 			name:         "ipv4-mapped ipv6 is unmapped",
 			json:         `{"vip":"::ffff:10.0.0.100","port":443,"backends":["::ffff:10.0.0.1"]}`,
 			wantVIP:      "10.0.0.100:443",
-			wantBackends: []string{"10.0.0.1"},
+			wantBackends: []Backend{backend("10.0.0.1", 1)},
 		},
 		{
 			name:     "missing vip, port and backends are all reported",
@@ -52,6 +58,19 @@ func TestParse(t *testing.T) {
 			name:     "backend equal to vip",
 			json:     `{"vip":"10.0.0.100","port":80,"backends":["10.0.0.100"]}`,
 			wantErrs: []string{`backends[0]: "10.0.0.100" is the vip`},
+		},
+		{
+			name: "weight out of range",
+			json: `{"vip":"10.0.0.100","port":80,"backends":[{"address":"10.0.0.1","weight":0},{"address":"10.0.0.2","weight":257}]}`,
+			wantErrs: []string{
+				"backends[0]: weight 0 is not between 1 and 256",
+				"backends[1]: weight 257 is not between 1 and 256",
+			},
+		},
+		{
+			name:     "unknown backend key",
+			json:     `{"vip":"10.0.0.100","port":80,"backends":[{"address":"10.0.0.1","wieght":2}]}`,
+			wantErrs: []string{`unknown field "wieght"`},
 		},
 		{
 			name:     "unknown key",
@@ -98,12 +117,16 @@ func TestParse(t *testing.T) {
 				t.Fatalf("got %d backends, want %d", len(cfg.Backends), len(tt.wantBackends))
 			}
 			for i, want := range tt.wantBackends {
-				if cfg.Backends[i] != netip.MustParseAddr(want) {
-					t.Errorf("backends[%d] = %v, want %s", i, cfg.Backends[i], want)
+				if cfg.Backends[i] != want {
+					t.Errorf("backends[%d] = %v, want %v", i, cfg.Backends[i], want)
 				}
 			}
 		})
 	}
+}
+
+func backend(addr string, weight int) Backend {
+	return Backend{Addr: netip.MustParseAddr(addr), Weight: weight}
 }
 
 func TestLoad(t *testing.T) {
